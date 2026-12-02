@@ -1307,11 +1307,21 @@ impl Writer {
             );
           }
 
-          // An ACKNACK that requests nothing although the reader has not acknowledged
-          // everything means the reader does not know what we have, typically a
-          // preemptive ACKNACK from a reader that matched us after our HEARTBEAT.
-          // Answer now instead of at the next heartbeat period.
-          if an.reader_sn_state.iter().next().is_none() && reader_proxy.all_acked_before <= last_seq
+          // A preemptive ACKNACK, which requests nothing from base 1 (base 0 from
+          // some implementations), comes from a reader that knows nothing of our
+          // samples, typically one that matched us after our HEARTBEAT. If we
+          // have samples it has not acknowledged, answer now instead of at the
+          // next heartbeat period.
+          //
+          // Only that one: an ACKNACK that requests nothing from a later base
+          // comes from a reader that has had our HEARTBEAT and is merely behind
+          // samples written since, which carry their own piggybacked HEARTBEAT.
+          // Answering it too, with a HEARTBEAT that asks for an ACKNACK, makes
+          // a reliable stream to a reader that answers at once (as ours do)
+          // trade HEARTBEATs and ACKNACKs for as long as samples are written.
+          if an.reader_sn_state.base() <= SequenceNumber::new(1)
+            && an.reader_sn_state.iter().next().is_none()
+            && reader_proxy.all_acked_before <= last_seq
           {
             let hb_message = MessageBuilder::new()
               .ts_msg(self.endianness, Some(Timestamp::now()))
@@ -2922,15 +2932,39 @@ mod tests {
       fn ack_nack(&mut self, requested: impl IntoIterator<Item = i64>, count: i32) {
         let requested: BTreeSet<SequenceNumber> =
           requested.into_iter().map(SequenceNumber::new).collect();
+        self.ack_nack_with(
+          SequenceNumberSet::from_base_and_set(SequenceNumber::new(1), &requested),
+          count,
+        );
+      }
+
+      fn ack_nack_with(&mut self, reader_sn_state: SequenceNumberSet, count: i32) {
         let ack_nack = AckNack {
           reader_id: self.reader_guid.entity_id,
           writer_id: self.writer.my_guid.entity_id,
-          reader_sn_state: SequenceNumberSet::from_base_and_set(SequenceNumber::new(1), &requested),
+          reader_sn_state,
           count,
         };
         self
           .writer
           .handle_ack_nack(self.reader_guid.prefix, &AckSubmessage::AckNack(ack_nack));
+      }
+
+      // The ACKNACK, and the HEARTBEATs the writer sent for it.
+      fn ack_nack_heartbeats(&mut self, base: i64, count: i32) -> i32 {
+        let before = self
+          .writer
+          .heartbeat_message_counter
+          .load(atomic::Ordering::SeqCst);
+        self.ack_nack_with(
+          SequenceNumberSet::new_empty(SequenceNumber::new(base)),
+          count,
+        );
+        self
+          .writer
+          .heartbeat_message_counter
+          .load(atomic::Ordering::SeqCst)
+          - before
       }
 
       // Timed events addressed to our reader that expire within `max_wait`.
@@ -3191,6 +3225,32 @@ mod tests {
         .reader_events(StdDuration::from_millis(50))
         .iter()
         .all(|event| !matches!(event, TimedEvent::SendRepairFrags { .. })));
+    }
+
+    // A preemptive ACKNACK (nothing requested from base 1, or base 0 as some
+    // implementations send it) gets a HEARTBEAT at once while samples are
+    // unacknowledged, and none when the writer has nothing.
+    #[test]
+    fn preemptive_acknack_is_answered_with_heartbeat() {
+      for base in [1, 0] {
+        let mut f = Fixture::user(5, 8, None);
+        assert_eq!(f.ack_nack_heartbeats(base, 1), 1, "base {base}");
+      }
+
+      let mut f = Fixture::user(0, 8, None);
+      assert_eq!(f.ack_nack_heartbeats(1, 1), 0);
+    }
+
+    // An ACKNACK that requests nothing from a later base comes from a reader
+    // that is behind samples written since our last HEARTBEAT. It gets no
+    // HEARTBEAT at once, so two readers and writers that answer each other at
+    // once do not trade HEARTBEATs and ACKNACKs while samples are written.
+    #[test]
+    fn acknack_of_a_reader_behind_is_not_answered_with_heartbeat() {
+      let mut f = Fixture::user(5, 8, None);
+      for (count, base) in [(1, 2), (2, 4), (3, 5)] {
+        assert_eq!(f.ack_nack_heartbeats(base, count), 0, "base {base}");
+      }
     }
 
     // A repeated ACKNACK count is a copy and changes nothing; a new count does.
