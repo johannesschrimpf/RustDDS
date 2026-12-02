@@ -1875,49 +1875,73 @@ impl Discovery {
   }
 
   fn add_local_writer(&self, guid: GUID) {
-    // Get writer data from db
-    let db = discovery_db_read(&self.discovery_db);
-    let writer_data = match db.get_local_topic_writer(guid) {
-      Some(d) => d,
-      None => {
-        warn!("Did not find a local writer {guid:?}");
-        return;
-      }
+    // Copy the writer and the readers on its topic out of the DB, and release
+    // the DB before publishing and notifying (see add_local_reader).
+    let (writer_data, existing_readers) = {
+      let db = discovery_db_read(&self.discovery_db);
+      let writer_data = match db.get_local_topic_writer(guid) {
+        Some(d) => d.clone(),
+        None => {
+          warn!("Did not find a local writer {guid:?}");
+          return;
+        }
+      };
+      let existing_readers: Vec<DiscoveredReaderData> = db
+        .readers_on_topic(writer_data.publication_topic_data.topic_name())
+        .into_iter()
+        .cloned()
+        .collect();
+      (writer_data, existing_readers)
     };
 
     // Publish it to SEDP (if needed)
-    self.sedp_publish_single_user_writer(writer_data);
+    self.sedp_publish_single_user_writer(&writer_data);
 
     // Send the ReaderUpdated notification on any existing readers on the writer's
     // topic This will result in matching the endpoints if possible
-    let existing_readers = db.readers_on_topic(writer_data.publication_topic_data.topic_name());
     for reader in existing_readers {
       self.send_discovery_notification(DiscoveryNotificationType::ReaderUpdated {
-        discovered_reader_data: reader.clone(),
+        discovered_reader_data: reader,
       });
     }
   }
 
   fn add_local_reader(&self, guid: GUID) {
-    // Get reader data from db
-    let db = discovery_db_read(&self.discovery_db);
-    let reader_data = match db.get_local_topic_reader(guid) {
-      Some(d) => d,
-      None => {
-        warn!("Did not find a local reader {guid:?}");
-        return;
-      }
+    // Copy the reader and the writers on its topic out of the DB, and release
+    // the DB before publishing and notifying. A notification send waits while
+    // the channel to the event loop is full, and a reliable SEDP write while
+    // its send window is. The event loop takes the DB read lock for a
+    // ParticipantUpdated notification, and RwLock lets no new reader in while
+    // a writer waits. Holding the DB here, an application thread creating an
+    // endpoint (DB write lock) would hold up the event loop, and the three
+    // would wait for each other. Only this thread removes endpoints from the
+    // DB, so the copy stays valid. An endpoint added meanwhile is matched by
+    // its own add_local_reader / add_local_writer.
+    let (reader_data, existing_writers) = {
+      let db = discovery_db_read(&self.discovery_db);
+      let reader_data = match db.get_local_topic_reader(guid) {
+        Some(d) => d.clone(),
+        None => {
+          warn!("Did not find a local reader {guid:?}");
+          return;
+        }
+      };
+      let existing_writers: Vec<DiscoveredWriterData> = db
+        .writers_on_topic(reader_data.subscription_topic_data.topic_name())
+        .into_iter()
+        .cloned()
+        .collect();
+      (reader_data, existing_writers)
     };
 
     // Publish it to SEDP (if needed)
-    self.sedp_publish_single_user_reader(reader_data);
+    self.sedp_publish_single_user_reader(&reader_data);
 
     // Send the WriterUpdated notification on any existing writers on the readers's
     // topic This will result in matching the endpoints if possible
-    let existing_writers = db.writers_on_topic(reader_data.subscription_topic_data.topic_name());
     for writer in existing_writers {
       self.send_discovery_notification(DiscoveryNotificationType::WriterUpdated {
-        discovered_writer_data: writer.clone(),
+        discovered_writer_data: writer,
       });
     }
   }
@@ -3260,5 +3284,229 @@ mod tests {
       "matches of the local writer with the remote reader, and of the local reader with the \
        remote writer: they were not matched again when the participant returned"
     );
+  }
+
+  // Discovery used to hold the Discovery DB read guard in add_local_reader
+  // while it sent a WriterUpdated notification for each writer on the topic.
+  // The channel to the event loop holds 32 notifications, so with more writers
+  // the send waited for the event loop. The event loop handles a
+  // ParticipantUpdated notification under the DB read lock, and the standard
+  // library's RwLock lets no new reader in while a writer waits. So an
+  // application thread creating an endpoint, which waits for the DB write
+  // lock, held up the event loop as well: Discovery waited for the event loop,
+  // the event loop for the application thread, and that thread for Discovery.
+  //
+  // The test sets that up. Two topic caches that the test holds stall the
+  // event loop at chosen points: first while it stores a sample from another
+  // participant, then while it builds a second new reader, right after it has
+  // told Discovery about the first one. Discovery then fills the channel with
+  // WriterUpdated notifications for the first new reader. A new participant
+  // announces itself meanwhile. If Discovery handles its SPDP announcement
+  // before the new reader, a ParticipantUpdated notification is ahead of the
+  // WriterUpdated ones, and the old code deadlocks. Otherwise the old code
+  // keeps the application thread waiting until the test releases the event
+  // loop. Which comes first depends on the order in which the event loop and
+  // Discovery take their work. Either way the application thread must get the
+  // write lock while the event loop is stalled.
+  #[test]
+  fn a_new_local_reader_does_not_hold_the_discovery_db_while_notifying() {
+    use std::sync::mpsc;
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::{
+      dds::{
+        qos::policy,
+        statusevents::{DataReaderStatus, DataWriterStatus},
+      },
+      no_key::DataReader,
+      CDRDeserializerAdapter, StatusEvented, TopicKind,
+    };
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    struct Item {
+      value: i32,
+    }
+    type Reader = DataReader<Item, CDRDeserializerAdapter<Item>>;
+
+    // More writers than notifications fit in the channel, so that Discovery
+    // waits in the middle of add_local_reader.
+    const FAN_OUT: usize = 40;
+    let domain_id = test_domain_id(46);
+    let qos = QosPolicyBuilder::new()
+      .reliability(policy::Reliability::BestEffort)
+      .durability(policy::Durability::Volatile)
+      .history(policy::History::KeepLast { depth: 1 })
+      .build();
+    let topic = |participant: &DomainParticipant, name: &str| {
+      participant
+        .create_topic(name.to_string(), "Item".to_string(), &qos, TopicKind::NoKey)
+        .unwrap()
+    };
+    // The writers a reader is matched with, as far as its status events tell.
+    // A full status channel drops events, so this can lag behind.
+    let matched = |reader: &Reader, count: &mut i32| {
+      while let Some(status) = reader.try_recv_status() {
+        if let DataReaderStatus::SubscriptionMatched { current, .. } = status {
+          *count = current.count();
+        }
+      }
+      *count
+    };
+    let wait_until = |what: &str, condition: &mut dyn FnMut() -> bool| {
+      let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+      while !condition() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(StdDuration::from_millis(20));
+      }
+    };
+
+    let participant = DomainParticipant::new(domain_id).expect("participant creation");
+    let publisher = participant.create_publisher(&qos).unwrap();
+    let subscriber = participant.create_subscriber(&qos).unwrap();
+    let fan_out_topic = topic(&participant, "fan_out");
+    let probe_topic = topic(&participant, "probe");
+    let _writers: Vec<_> = (0..FAN_OUT)
+      .map(|_| {
+        publisher
+          .create_datawriter_no_key_cdr::<Item>(&fan_out_topic, None)
+          .unwrap()
+      })
+      .collect();
+    let stall_reader: Reader = subscriber
+      .create_datareader_no_key_cdr(&topic(&participant, "stall"), None)
+      .unwrap();
+    let other = DomainParticipant::new(domain_id).expect("participant creation");
+    let other_writer = other
+      .create_publisher(&qos)
+      .unwrap()
+      .create_datawriter_no_key_cdr::<Item>(&topic(&other, "stall"), None)
+      .unwrap();
+    // Both sides: the other writer sends only to readers it has matched.
+    let (mut stall_matches, mut other_writer_matched) = (0, false);
+    wait_until("the other participant's writer is matched", &mut || {
+      while let Some(status) = other_writer.try_recv_status() {
+        other_writer_matched |= matches!(status, DataWriterStatus::PublicationMatched { .. });
+      }
+      matched(&stall_reader, &mut stall_matches) == 1 && other_writer_matched
+    });
+    std::thread::sleep(StdDuration::from_millis(500)); // let discovery settle
+
+    let dds_cache = participant.dds_cache();
+    let topic_cache = |name: &str| {
+      dds_cache
+        .read()
+        .unwrap()
+        .get_existing_topic_cache(name)
+        .unwrap()
+    };
+
+    // Stall the event loop while it stores the other participant's sample.
+    let stall_cache = topic_cache("stall");
+    let stall_guard = stall_cache.lock().unwrap();
+    other_writer.write(Item { value: 1 }, None).unwrap();
+    std::thread::sleep(StdDuration::from_millis(300));
+
+    // Meanwhile: a new reader on the fan-out topic, and a reader on a topic
+    // whose cache the test holds once the reader exists.
+    let new_reader: Reader = subscriber
+      .create_datareader_no_key_cdr(&fan_out_topic, None)
+      .unwrap();
+    let second_stall_reader: Reader = subscriber
+      .create_datareader_no_key_cdr(&topic(&participant, "second_stall"), None)
+      .unwrap();
+    let second_stall_cache = topic_cache("second_stall");
+    let second_stall_guard = second_stall_cache.lock().unwrap();
+    // A new participant, whose SPDP announcement waits in the socket.
+    let newcomer = DomainParticipant::new(domain_id).expect("participant creation");
+    let newcomer_prefix = newcomer.guid().prefix;
+    std::thread::sleep(StdDuration::from_millis(300));
+    let mut new_reader_matches = 0;
+    assert_eq!(
+      matched(&new_reader, &mut new_reader_matches),
+      0,
+      "setup: the event loop did not stall on the first topic cache"
+    );
+
+    // The event loop delivers the SPDP announcement, tells Discovery about the
+    // new reader and stalls on the second reader. Discovery adds the new
+    // reader and fills the channel with WriterUpdated notifications. If it
+    // takes the SPDP announcement first, as it mostly does, a
+    // ParticipantUpdated notification is ahead of them.
+    drop(stall_guard);
+    let discovery_db = participant.discovery_db();
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(1);
+    let newcomer_known = loop {
+      let known = discovery_db_read(&discovery_db)
+        .find_participant_proxy(newcomer_prefix)
+        .is_some();
+      if known || std::time::Instant::now() > deadline {
+        break known;
+      }
+      std::thread::sleep(StdDuration::from_millis(20));
+    };
+    std::thread::sleep(StdDuration::from_millis(300));
+    assert_eq!(
+      matched(&new_reader, &mut new_reader_matches),
+      0,
+      "setup: the event loop did not stall on the second topic cache"
+    );
+
+    // An application thread creates a writer meanwhile. That waits for the
+    // DB write lock.
+    let (created_sender, created) = mpsc::channel();
+    let probe_publisher = publisher.clone();
+    let probe = std::thread::spawn(move || {
+      let writer = probe_publisher.create_datawriter_no_key_cdr::<Item>(&probe_topic, None);
+      created_sender.send(()).unwrap();
+      writer
+    });
+    let created_while_stalled = created.recv_timeout(StdDuration::from_secs(2)).is_ok();
+
+    // The event loop goes on to the ParticipantUpdated notification.
+    drop(second_stall_guard);
+    let created_at_all =
+      created_while_stalled || created.recv_timeout(StdDuration::from_secs(5)).is_ok();
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+    while matched(&new_reader, &mut new_reader_matches) == 0 && std::time::Instant::now() < deadline
+    {
+      std::thread::sleep(StdDuration::from_millis(20));
+    }
+
+    if !(created_while_stalled && created_at_all && new_reader_matches > 0) {
+      // Dropping the endpoints or participants of a deadlocked participant
+      // waits for it: the probe holds the Publisher's lock, and the
+      // participant waits for its threads.
+      std::mem::forget((
+        participant,
+        publisher,
+        subscriber,
+        _writers,
+        stall_reader,
+        new_reader,
+        second_stall_reader,
+        other,
+        other_writer,
+        newcomer,
+        probe,
+      ));
+      panic!(
+        "created a writer while the event loop was stalled: {created_while_stalled}, at all: \
+         {created_at_all}; the new reader has been matched with writers: {}; the newcomer was in \
+         the Discovery DB before: {newcomer_known}. {}",
+        new_reader_matches > 0,
+        match (created_while_stalled, created_at_all) {
+          (false, false) => {
+            "Deadlock: Discovery held the Discovery DB while it waited for room in the \
+             notification channel, and the event loop waited behind the writer."
+          }
+          (false, true) => {
+            "Discovery held the Discovery DB while it waited for room in the notification channel."
+          }
+          _ => "The event loop did not resume.",
+        }
+      );
+    }
+    probe.join().unwrap().expect("writer creation");
   }
 }
